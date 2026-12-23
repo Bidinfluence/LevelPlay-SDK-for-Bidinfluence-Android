@@ -1,0 +1,111 @@
+name: Fast Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch: {}
+
+jobs:
+  build:
+    name: Build + Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # required for softprops/action-gh-release to create releases
+    env:
+      JAVA_TOOL_OPTIONS: -Dfile.encoding=UTF8
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Ensure Gradle is available (if no gradlew)
+        id: gradle_setup
+        run: |
+          if [ ! -f "./gradlew" ]; then
+            echo "No gradlew — installing Gradle 8.11.1"
+            sudo apt-get update -y
+            sudo apt-get install -y wget unzip
+            wget -q "https://services.gradle.org/distributions/gradle-8.11.1-bin.zip" -P /tmp
+            sudo unzip -o /tmp/gradle-8.11.1-bin.zip -d /opt/gradle
+            echo "PATH=/opt/gradle/gradle-8.11.1/bin:$PATH" >> $GITHUB_ENV
+            echo "gradlew_missing=true" >> $GITHUB_OUTPUT
+          else
+            chmod +x ./gradlew
+            echo "gradlew_missing=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Create Gradle wrapper (when missing)
+        if: steps.gradle_setup.outputs.gradlew_missing == 'true'
+        run: |
+          gradle wrapper --gradle-version 8.11.1
+          chmod +x ./gradlew
+
+      - name: Install Android SDK
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y wget unzip lib32z1 lib32stdc++6
+          ANDROID_SDK_ROOT="$HOME/android-sdk"
+          mkdir -p "$ANDROID_SDK_ROOT"
+          wget -q "https://dl.google.com/android/repository/commandlinetools-linux-9477386_latest.zip" -O /tmp/cmdline-tools.zip
+          unzip -q /tmp/cmdline-tools.zip -d /tmp/cmdline-tools
+          mkdir -p "$ANDROID_SDK_ROOT/cmdline-tools/latest"
+          mv /tmp/cmdline-tools/cmdline-tools/* "$ANDROID_SDK_ROOT/cmdline-tools/latest/"
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT" >> $GITHUB_ENV
+          echo "ANDROID_HOME=$ANDROID_SDK_ROOT" >> $GITHUB_ENV
+          echo "PATH=$ANDROID_SDK_ROOT/cmdline-tools/latest/bin:$ANDROID_SDK_ROOT/platform-tools:$PATH" >> $GITHUB_ENV
+          yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_SDK_ROOT" --licenses || true
+          "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_SDK_ROOT" "platform-tools" "platforms;android-36" "build-tools;35.0.0"
+          echo "sdk.dir=$ANDROID_SDK_ROOT" > local.properties
+
+      - name: Publish core SDK 1.0.0 to mavenLocal
+        run: |
+          git clone --depth 1 --branch v1.0.0 https://github.com/Bidinfluence/bidinfluence-sdk-android.git /tmp/bidinfluence-sdk-android
+          cp /tmp/bidinfluence-sdk-android/gradle.properties.example /tmp/bidinfluence-sdk-android/gradle.properties
+          echo "sdk.dir=$ANDROID_SDK_ROOT" > /tmp/bidinfluence-sdk-android/local.properties
+          chmod +x /tmp/bidinfluence-sdk-android/gradlew
+          /tmp/bidinfluence-sdk-android/gradlew -p /tmp/bidinfluence-sdk-android :sdk:publishToMavenLocal --no-daemon --stacktrace
+
+      - name: Build adapter AAR
+        run: ./gradlew clean :levelplay-adapter:assembleRelease --no-daemon --stacktrace
+
+      - name: Verify AAR
+        run: |
+          aar=levelplay-adapter/build/outputs/aar/levelplay-adapter-release.aar
+          if [ ! -f "$aar" ]; then
+            echo "AAR not found: $aar"
+            find levelplay-adapter/build/outputs/aar -name '*.aar' -print 2>/dev/null || true
+            exit 1
+          fi
+
+      - name: Build clean source archive (git archive)
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        run: |
+          git archive --format=zip --output LevelPlay-SDK-for-Bidinfluence-Android-release.zip HEAD
+          chmod +x tools/verify-clean-archive.sh
+          tools/verify-clean-archive.sh LevelPlay-SDK-for-Bidinfluence-Android-release.zip
+
+      - name: Create GitHub Release and upload AAR
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: ${{ github.ref_name }}
+          body: |
+            LevelPlay adapter 1.0.0 on Bidinfluence SDK full-video 1.0.0.
+
+            - Core SDK is a Maven dependency, not vendored in this repo.
+            - Consent, CCPA, and COPPA are applied before SDK init.
+            - HTTP 204 is no-fill. Reward fires only from onUserRewarded.
+            - Android TV uses FullscreenPolicy.AUTO.
+          files: |
+            levelplay-adapter/build/outputs/aar/levelplay-adapter-release.aar
+            LevelPlay-SDK-for-Bidinfluence-Android-release.zip
+          draft: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
